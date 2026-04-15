@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""
+depgraph.py - Module dependency graph extractor for Python codebases.
+
+Scans a Python project directory, builds a directed graph of import
+relationships between internal modules, and produces Mermaid diagram
+files with embedded fingerprints for drift detection.
+
+Commands:
+    scan      - Output dependency graph as JSON
+    generate  - Generate a Mermaid diagram file with fingerprint
+    check     - CI gate: exit 1 if diagram is stale (zero output on success)
+    diff      - Human-readable drift report
+
+Uses only Python standard library.
+"""
+
+import ast
+import hashlib
+import json
+import pathlib
+import sys
+import textwrap
+
+
+# ---------------------------------------------------------------------------
+# Extraction layer
+# ---------------------------------------------------------------------------
+
+def discover_modules(root: pathlib.Path) -> dict[str, pathlib.Path]:
+    """Map dotted module names to their file paths under *root*."""
+    modules = {}
+    root = root.resolve()
+    for py in sorted(root.rglob("*.py")):
+        rel = py.relative_to(root)
+        parts = list(rel.parts)
+        # Skip hidden dirs, __pycache__, common non-source dirs
+        if any(p.startswith(".") or p == "__pycache__" or p == "node_modules" for p in parts):
+            continue
+        if parts[-1] == "__init__.py":
+            parts = parts[:-1]
+            if not parts:
+                continue  # root __init__.py
+        else:
+            parts[-1] = parts[-1].removesuffix(".py")
+        mod_name = ".".join(parts)
+        modules[mod_name] = py
+    return modules
+
+
+def _resolve_import(name: str, known_modules: set[str]) -> str | None:
+    """Return the best-matching internal module for an import name."""
+    # Try exact match first, then progressively shorter prefixes
+    candidate = name
+    while candidate:
+        if candidate in known_modules:
+            return candidate
+        dot = candidate.rfind(".")
+        if dot == -1:
+            break
+        candidate = candidate[:dot]
+    return None
+
+
+def extract_imports(filepath: pathlib.Path, known_modules: set[str]) -> set[str]:
+    """Parse a Python file and return set of internal module names it imports."""
+    try:
+        source = filepath.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(source, filename=str(filepath))
+    except (SyntaxError, UnicodeDecodeError):
+        return set()
+
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                resolved = _resolve_import(alias.name, known_modules)
+                if resolved:
+                    imports.add(resolved)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                resolved = _resolve_import(node.module, known_modules)
+                if resolved:
+                    imports.add(resolved)
+    return imports
+
+
+def build_graph(root: pathlib.Path) -> dict:
+    """Build the full dependency graph.
+
+    Returns:
+        {"modules": ["a", "b", ...], "edges": [["a", "b"], ...]}
+    """
+    modules = discover_modules(root)
+    known = set(modules.keys())
+    edges = []
+    for mod_name, filepath in sorted(modules.items()):
+        for dep in sorted(extract_imports(filepath, known)):
+            if dep != mod_name:  # skip self-imports
+                edges.append([mod_name, dep])
+    return {"modules": sorted(known), "edges": edges}
+
+
+# ---------------------------------------------------------------------------
+# Fingerprint layer
+# ---------------------------------------------------------------------------
+
+def compute_fingerprint(graph: dict) -> str:
+    """SHA-256 fingerprint of sorted modules + edges."""
+    canonical = json.dumps(
+        {"modules": sorted(graph["modules"]),
+         "edges": sorted(graph["edges"])},
+        sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def extract_fingerprint(mmd_path: pathlib.Path) -> str | None:
+    """Read the fingerprint comment from a Mermaid file's header."""
+    try:
+        for line in mmd_path.read_text().splitlines()[:5]:
+            if line.strip().startswith("%% fingerprint:"):
+                return line.strip().split(":", 1)[1].strip()
+    except FileNotFoundError:
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Generation layer (Mermaid graph TD)
+# ---------------------------------------------------------------------------
+
+def _sanitize_id(name: str) -> str:
+    """Convert dotted module name to a valid Mermaid node ID."""
+    return name.replace(".", "_").replace("-", "_")
+
+
+def generate_mermaid(graph: dict) -> str:
+    """Produce Mermaid graph TD source with fingerprint header."""
+    fp = compute_fingerprint(graph)
+    lines = [
+        f"%% fingerprint: {fp}",
+        "%% auto-generated by depgraph.py - do not edit manually",
+        "graph TD",
+    ]
+    # Node declarations with readable labels
+    for mod in graph["modules"]:
+        node_id = _sanitize_id(mod)
+        lines.append(f"    {node_id}[\"{mod}\"]")
+    # Edge declarations
+    for src, dst in graph["edges"]:
+        lines.append(f"    {_sanitize_id(src)} --> {_sanitize_id(dst)}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Diff layer
+# ---------------------------------------------------------------------------
+
+def compute_diff(old_graph: dict, new_graph: dict) -> dict:
+    """Compute structural differences between two graphs.
+
+    Returns dict with keys: added_modules, removed_modules,
+    added_edges, removed_edges.
+    """
+    old_mods = set(old_graph["modules"])
+    new_mods = set(new_graph["modules"])
+    old_edges = set(tuple(e) for e in old_graph["edges"])
+    new_edges = set(tuple(e) for e in new_graph["edges"])
+    return {
+        "added_modules": sorted(new_mods - old_mods),
+        "removed_modules": sorted(old_mods - new_mods),
+        "added_edges": sorted(new_edges - old_edges),
+        "removed_edges": sorted(old_edges - new_edges),
+    }
+
+
+def parse_mermaid_graph(mmd_text: str) -> dict:
+    """Parse a Mermaid graph TD back into our graph dict format."""
+    modules = set()
+    edges = []
+    id_to_label = {}
+    for line in mmd_text.splitlines():
+        line = line.strip()
+        if line.startswith("%%") or line.startswith("graph ") or not line:
+            continue
+        # Node declaration: node_id["label"]
+        if '["' in line and '"]' in line and "-->" not in line:
+            node_id = line.split("[")[0].strip()
+            label = line.split('["')[1].split('"]')[0]
+            id_to_label[node_id] = label
+            modules.add(label)
+        # Edge: src --> dst
+        elif "-->" in line:
+            parts = line.split("-->")
+            src_id = parts[0].strip()
+            dst_id = parts[1].strip()
+            src = id_to_label.get(src_id, src_id.replace("_", "."))
+            dst = id_to_label.get(dst_id, dst_id.replace("_", "."))
+            modules.add(src)
+            modules.add(dst)
+            edges.append([src, dst])
+    return {"modules": sorted(modules), "edges": sorted(edges)}
+
+
+def format_diff(diff: dict) -> str:
+    """Format a diff dict into human-readable output."""
+    sections = []
+    if diff["added_modules"]:
+        sections.append("Added modules:\n" + "\n".join(f"  + {m}" for m in diff["added_modules"]))
+    if diff["removed_modules"]:
+        sections.append("Removed modules:\n" + "\n".join(f"  - {m}" for m in diff["removed_modules"]))
+    if diff["added_edges"]:
+        sections.append("Added dependencies:\n" + "\n".join(f"  + {s} -> {d}" for s, d in diff["added_edges"]))
+    if diff["removed_edges"]:
+        sections.append("Removed dependencies:\n" + "\n".join(f"  - {s} -> {d}" for s, d in diff["removed_edges"]))
+    if not sections:
+        return "No changes detected."
+    return "\n\n".join(sections) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+USAGE = textwrap.dedent("""\
+    Usage: python depgraph.py <command> <args>
+
+    Commands:
+      scan     <project_dir>                   Output dependency graph as JSON
+      generate <project_dir> <output.mmd>      Generate Mermaid diagram
+      check    <project_dir> <diagram.mmd>     CI gate: exit 1 if stale
+      diff     <project_dir> <diagram.mmd>     Human-readable drift report
+""")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if not args:
+        print(USAGE, file=sys.stderr)
+        return 1
+
+    cmd = args[0]
+
+    if cmd == "scan":
+        if len(args) < 2:
+            print("Usage: python depgraph.py scan <project_dir>", file=sys.stderr)
+            return 1
+        root = pathlib.Path(args[1])
+        if not root.is_dir():
+            print(f"Error: {root} is not a directory", file=sys.stderr)
+            return 1
+        graph = build_graph(root)
+        print(json.dumps(graph, indent=2))
+        return 0
+
+    elif cmd == "generate":
+        if len(args) < 3:
+            print("Usage: python depgraph.py generate <project_dir> <output.mmd>", file=sys.stderr)
+            return 1
+        root = pathlib.Path(args[1])
+        out = pathlib.Path(args[2])
+        if not root.is_dir():
+            print(f"Error: {root} is not a directory", file=sys.stderr)
+            return 1
+        graph = build_graph(root)
+        mmd = generate_mermaid(graph)
+        out.write_text(mmd)
+        fp = compute_fingerprint(graph)
+        print(f"Generated {out} (fingerprint: {fp})")
+        return 0
+
+    elif cmd == "check":
+        if len(args) < 3:
+            print("Usage: python depgraph.py check <project_dir> <diagram.mmd>", file=sys.stderr)
+            return 1
+        root = pathlib.Path(args[1])
+        mmd_path = pathlib.Path(args[2])
+        if not root.is_dir():
+            print(f"Error: {root} is not a directory", file=sys.stderr)
+            return 1
+        if not mmd_path.exists():
+            print(f"Error: {mmd_path} not found", file=sys.stderr)
+            return 1
+        graph = build_graph(root)
+        current_fp = compute_fingerprint(graph)
+        stored_fp = extract_fingerprint(mmd_path)
+        if current_fp != stored_fp:
+            return 1  # stale - zero output on purpose
+        return 0  # up to date
+
+    elif cmd == "diff":
+        if len(args) < 3:
+            print("Usage: python depgraph.py diff <project_dir> <diagram.mmd>", file=sys.stderr)
+            return 1
+        root = pathlib.Path(args[1])
+        mmd_path = pathlib.Path(args[2])
+        if not root.is_dir():
+            print(f"Error: {root} is not a directory", file=sys.stderr)
+            return 1
+        if not mmd_path.exists():
+            print(f"Error: {mmd_path} not found", file=sys.stderr)
+            return 1
+        old_graph = parse_mermaid_graph(mmd_path.read_text())
+        new_graph = build_graph(root)
+        d = compute_diff(old_graph, new_graph)
+        print(format_diff(d))
+        return 0
+
+    else:
+        print(f"Unknown command: {cmd}\n{USAGE}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
