@@ -45,7 +45,9 @@ class MethodModel:
 
     @property
     def visibility(self) -> str:
-        if self.name.startswith("__") and not self.name.endswith("__"):
+        if self.name.startswith("__") and self.name.endswith("__"):
+            return "public"  # dunder methods are public
+        if self.name.startswith("__"):
             return "private"
         if self.name.startswith("_"):
             return "protected"
