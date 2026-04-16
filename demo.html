@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>codebase-diagrams Demo</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #f5f5f5; color: #111; }
+    header { background: #1e293b; color: #fff; padding: 16px 24px; }
+    header h1 { font-size: 20px; font-weight: 600; }
+    header p { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+    .tabs { display: flex; gap: 0; border-bottom: 2px solid #e2e8f0; background: #fff; }
+    .tab { padding: 12px 24px; cursor: pointer; font-size: 14px; font-weight: 500; color: #64748b; border-bottom: 2px solid transparent; margin-bottom: -2px; transition: all 0.15s; }
+    .tab:hover { color: #334155; }
+    .tab.active { color: #2563eb; border-bottom-color: #2563eb; }
+    .panel { background: #fff; min-height: calc(100vh - 110px); }
+    .info-bar { padding: 8px 24px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 12px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>codebase-diagrams</h1>
+    <p>Self-analysis: depgraph.py + umlgraph.py analyzing their own source code</p>
+  </header>
+  <div id="root"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script>
+    // Embedded data from running the tools on themselves
+    const DEP_DATA = {"modules":["depgraph","test_depgraph","test_umlgraph","umlgraph"],"edges":[["test_depgraph","depgraph"],["test_umlgraph","umlgraph"]]};
+
+    const UML_CLASSES = [{"name":"MethodModel","bases":[],"attributes":[{"name":"name","type_annotation":"str","visibility":"public"},{"name":"params","type_annotation":"list[str]","visibility":"public"},{"name":"return_annotation","type_annotation":"str | None","visibility":"public"},{"name":"is_static","type_annotation":"bool","visibility":"public"},{"name":"is_classmethod","type_annotation":"bool","visibility":"public"},{"name":"is_property","type_annotation":"bool","visibility":"public"}],"methods":[{"name":"visibility","params":[],"return_annotation":"str","visibility":"public","is_static":false,"is_classmethod":false,"is_property":true}],"referenced_types":[]},{"name":"AttributeModel","bases":[],"attributes":[{"name":"name","type_annotation":"str","visibility":"public"},{"name":"type_annotation","type_annotation":"str | None","visibility":"public"},{"name":"is_class_var","type_annotation":"bool","visibility":"public"}],"methods":[{"name":"visibility","params":[],"return_annotation":"str","visibility":"public","is_static":false,"is_classmethod":false,"is_property":true}],"referenced_types":[]},{"name":"ClassModel","bases":[],"attributes":[{"name":"name","type_annotation":"str","visibility":"public"},{"name":"bases","type_annotation":"list[str]","visibility":"public"},{"name":"attributes","type_annotation":"list[AttributeModel]","visibility":"public"},{"name":"methods","type_annotation":"list[MethodModel]","visibility":"public"},{"name":"referenced_types","type_annotation":"set[str]","visibility":"public"},{"name":"source","type_annotation":"str","visibility":"public"},{"name":"filepath","type_annotation":"str","visibility":"public"},{"name":"lineno","type_annotation":"int","visibility":"public"}],"methods":[{"name":"public_members","params":[],"return_annotation":"int","visibility":"public","is_static":false,"is_classmethod":false,"is_property":true},{"name":"total_members","params":[],"return_annotation":"int","visibility":"public","is_static":false,"is_classmethod":false,"is_property":true}],"referenced_types":["AttributeModel","MethodModel"]},{"name":"Suggestion","bases":[],"attributes":[{"name":"category","type_annotation":"str","visibility":"public"},{"name":"severity","type_annotation":"str","visibility":"public"},{"name":"class_name","type_annotation":"str","visibility":"public"},{"name":"title","type_annotation":"str","visibility":"public"},{"name":"description","type_annotation":"str","visibility":"public"},{"name":"evidence","type_annotation":"list[str]","visibility":"public"},{"name":"source","type_annotation":"str","visibility":"public"}],"methods":[{"name":"to_dict","params":[],"return_annotation":"dict","visibility":"public","is_static":false,"is_classmethod":false,"is_property":false}],"referenced_types":[]}];
+
+    const UML_SUGGESTIONS = [{"category":"god_class","severity":"critical","class_name":"ClassModel","title":"God Class: ClassModel","description":"ClassModel has 10 public members and 10 total members. Consider splitting into smaller, focused classes with single responsibilities.","evidence":["Public members: 10","Total members: 10"],"source":"structural"},{"category":"god_class","severity":"critical","class_name":"Suggestion","title":"God Class: Suggestion","description":"Suggestion has 8 public members and 8 total members. Consider splitting into smaller, focused classes with single responsibilities.","evidence":["Public members: 8","Total members: 8"],"source":"structural"}];
+  </script>
+  <script>
+    // =========================================================================
+    // Force-directed layout engine (shared)
+    // =========================================================================
+    function initPositions(names, width, height) {
+      const positions = {};
+      const cx = width / 2, cy = height / 2;
+      const radius = Math.min(width, height) * 0.3;
+      names.forEach((name, i) => {
+        const angle = (2 * Math.PI * i) / names.length;
+        positions[name] = { x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle), vx: 0, vy: 0 };
+      });
+      return positions;
+    }
+
+    function simulate(positions, edges, opts = {}) {
+      const { iterations = 250, repulsion = 10000, attraction = 0.004, idealLen = 160, damping = 0.88 } = opts;
+      const nodes = Object.keys(positions);
+      for (let iter = 0; iter < iterations; iter++) {
+        for (let i = 0; i < nodes.length; i++) {
+          for (let j = i + 1; j < nodes.length; j++) {
+            const a = positions[nodes[i]], b = positions[nodes[j]];
+            const dx = b.x - a.x, dy = b.y - a.y;
+            const dist = Math.max(Math.sqrt(dx * dx + dy * dy), 1);
+            const f = repulsion / (dist * dist);
+            const fx = (dx / dist) * f, fy = (dy / dist) * f;
+            a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
+          }
+        }
+        for (const [src, dst] of edges) {
+          if (!positions[src] || !positions[dst]) continue;
+          const a = positions[src], b = positions[dst];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const dist = Math.max(Math.sqrt(dx * dx + dy * dy), 1);
+          const f = attraction * (dist - idealLen);
+          const fx = (dx / dist) * f, fy = (dy / dist) * f;
+          a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+        }
+        for (const id of nodes) {
+          const n = positions[id];
+          n.vx *= damping; n.vy *= damping;
+          n.x += n.vx * 0.7; n.y += n.vy * 0.7;
+        }
+      }
+      return positions;
+    }
+
+    function fitViewBox(positions, padding = 80, extraW = 0, extraH = 0) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of Object.values(positions)) {
+        minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
+      }
+      return { x: minX - padding - extraW/2, y: minY - padding - extraH/2, w: maxX - minX + padding * 2 + extraW, h: maxY - minY + padding * 2 + extraH };
+    }
+
+    // =========================================================================
+    // DepGraphVisualizer
+    // =========================================================================
+    const e = React.createElement;
+
+    function DepGraphVisualizer({ graphData }) {
+      const svgRef = React.useRef(null);
+      const [positions, setPositions] = React.useState({});
+      const [hoveredNode, setHoveredNode] = React.useState(null);
+      const [dragging, setDragging] = React.useState(null);
+      const [viewBox, setViewBox] = React.useState({ x: 0, y: 0, w: 900, h: 600 });
+
+      const modules = graphData.modules || [];
+      const edges = graphData.edges || [];
+
+      React.useEffect(() => {
+        if (!modules.length) return;
+        const pos = initPositions(modules, 900, 600);
+        simulate(pos, edges, { repulsion: 8000, attraction: 0.005, idealLen: 120, iterations: 300 });
+        setPositions({ ...pos });
+        setViewBox(fitViewBox(pos));
+      }, []);
+
+      const onMouseDown = React.useCallback((ev, mod) => {
+        ev.stopPropagation();
+        setDragging({ mod, startX: ev.clientX, startY: ev.clientY, origX: positions[mod].x, origY: positions[mod].y });
+      }, [positions]);
+
+      const onMouseMove = React.useCallback((ev) => {
+        if (!dragging) return;
+        const svg = svgRef.current, rect = svg.getBoundingClientRect();
+        const sx = viewBox.w / rect.width, sy = viewBox.h / rect.height;
+        setPositions(prev => ({ ...prev, [dragging.mod]: { ...prev[dragging.mod], x: dragging.origX + (ev.clientX - dragging.startX) * sx, y: dragging.origY + (ev.clientY - dragging.startY) * sy } }));
+      }, [dragging, viewBox]);
+
+      const onMouseUp = React.useCallback(() => setDragging(null), []);
+
+      const highlightedEdges = new Set(), highlightedNodes = new Set();
+      if (hoveredNode) {
+        highlightedNodes.add(hoveredNode);
+        for (const [s, d] of edges) {
+          if (s === hoveredNode || d === hoveredNode) { highlightedEdges.add(s + '->' + d); highlightedNodes.add(s); highlightedNodes.add(d); }
+        }
+      }
+
+      function arrow(x1, y1, x2, y2, r) {
+        const dx = x2 - x1, dy = y2 - y1, dist = Math.max(Math.sqrt(dx*dx + dy*dy), 1);
+        const ux = dx/dist, uy = dy/dist;
+        const ex = x2 - ux * (r + 2), ey = y2 - uy * (r + 2);
+        const sx = x1 + ux * (r + 2), sy = y1 + uy * (r + 2);
+        const a = 6;
+        return { sx, sy, ex, ey, ax1: ex - ux*a - uy*a*0.5, ay1: ey - uy*a + ux*a*0.5, ax2: ex - ux*a + uy*a*0.5, ay2: ey - uy*a - ux*a*0.5 };
+      }
+
+      return e('svg', {
+        ref: svgRef,
+        viewBox: `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`,
+        style: { width: '100%', height: '100%', minHeight: 500, background: '#fafafa' },
+        onMouseMove, onMouseUp, onMouseLeave: onMouseUp,
+      },
+        edges.map(([src, dst]) => {
+          const a = positions[src], b = positions[dst];
+          if (!a || !b) return null;
+          const key = src + '->' + dst;
+          const hl = highlightedEdges.has(key);
+          const dim = hoveredNode && !hl;
+          const pts = arrow(a.x, a.y, b.x, b.y, 8);
+          return e('g', { key, opacity: dim ? 0.15 : 1 },
+            e('line', { x1: pts.sx, y1: pts.sy, x2: pts.ex, y2: pts.ey, stroke: hl ? '#2563eb' : '#999', strokeWidth: hl ? 2 : 1 }),
+            e('polygon', { points: `${pts.ex},${pts.ey} ${pts.ax1},${pts.ay1} ${pts.ax2},${pts.ay2}`, fill: hl ? '#2563eb' : '#999' })
+          );
+        }),
+        modules.map(mod => {
+          const pos = positions[mod];
+          if (!pos) return null;
+          const hl = highlightedNodes.has(mod);
+          const dim = hoveredNode && !hl;
+          return e('g', { key: mod, opacity: dim ? 0.2 : 1, style: { cursor: 'pointer' },
+            onMouseDown: ev => onMouseDown(ev, mod),
+            onMouseEnter: () => setHoveredNode(mod), onMouseLeave: () => setHoveredNode(null) },
+            e('circle', { cx: pos.x, cy: pos.y, r: 8, fill: hl ? '#2563eb' : '#4b5563', stroke: '#fff', strokeWidth: 2 }),
+            e('text', { x: pos.x, y: pos.y - 14, textAnchor: 'middle', fontSize: 12, fill: hl ? '#1e40af' : '#374151', fontFamily: 'system-ui', fontWeight: hl ? 600 : 400 }, mod)
+          );
+        })
+      );
+    }
+
+    // =========================================================================
+    // UMLVisualizer
+    // =========================================================================
+    const VIS_MAP = { public: '+', protected: '#', private: '-' };
+    const BOX_HDR = 28, BOX_ROW = 18, BOX_PAD = 8, BOX_MIN_W = 180;
+    const SEV_COLORS = { critical: '#dc2626', warning: '#d97706', info: '#2563eb' };
+    const SEV_BG = { critical: '#fef2f2', warning: '#fffbeb', info: '#eff6ff' };
+
+    function measureBox(cls) {
+      const ac = (cls.attributes||[]).length, mc = (cls.methods||[]).length;
+      const rows = Math.max(ac + mc, 1);
+      const seps = (ac > 0 ? 1 : 0) + (mc > 0 ? 1 : 0);
+      const height = BOX_HDR + rows * BOX_ROW + seps * 4 + BOX_PAD;
+      let maxLen = cls.name.length;
+      for (const a of cls.attributes||[]) maxLen = Math.max(maxLen, (a.type_annotation||'').length + a.name.length + 4);
+      for (const m of cls.methods||[]) maxLen = Math.max(maxLen, m.name.length + (m.params||[]).join(', ').length + 6);
+      return { width: Math.max(BOX_MIN_W, maxLen * 7 + BOX_PAD * 2), height };
+    }
+
+    function UMLBox({ cls, x, y, highlighted, dimmed, selected, onMouseDown, onClick }) {
+      const { width, height } = measureBox(cls);
+      const vis = v => VIS_MAP[v] || '+';
+      const attrs = cls.attributes || [], meths = cls.methods || [];
+      let fillColor = '#fff', strokeColor = '#374151', headerBg = '#f3f4f6';
+      if (selected) { strokeColor = '#2563eb'; headerBg = '#dbeafe'; fillColor = '#f0f7ff'; }
+      else if (highlighted) { strokeColor = '#d97706'; headerBg = '#fef3c7'; fillColor = '#fffbeb'; }
+
+      const children = [
+        e('rect', { width, height, rx: 4, fill: fillColor, stroke: strokeColor, strokeWidth: selected ? 2 : 1.5 }),
+        e('rect', { width, height: BOX_HDR, rx: 4, fill: headerBg, stroke: strokeColor, strokeWidth: selected ? 2 : 1.5 }),
+        e('rect', { y: BOX_HDR - 4, width, height: 4, fill: headerBg }),
+        e('text', { x: width/2, y: BOX_HDR/2+1, textAnchor: 'middle', dominantBaseline: 'middle', fontSize: 13, fontWeight: 700, fontFamily: 'system-ui', fill: '#111827' }, cls.name),
+      ];
+
+      let rowY = BOX_HDR;
+      if (attrs.length > 0) {
+        children.push(e('line', { x1: 0, y1: rowY, x2: width, y2: rowY, stroke: strokeColor, strokeWidth: 0.5 }));
+        attrs.forEach((a, i) => {
+          children.push(e('text', { key: 'a'+i, x: BOX_PAD, y: rowY + 2 + (i+0.5)*BOX_ROW, fontSize: 11, fontFamily: 'monospace', fill: '#374151', dominantBaseline: 'middle' },
+            `${vis(a.visibility)} ${a.type_annotation ? a.type_annotation + ' ' : ''}${a.name}`));
+        });
+      }
+      const methStart = rowY + (attrs.length > 0 ? attrs.length * BOX_ROW + 4 : 0);
+      if (meths.length > 0) {
+        children.push(e('line', { x1: 0, y1: methStart, x2: width, y2: methStart, stroke: strokeColor, strokeWidth: 0.5 }));
+        meths.forEach((m, i) => {
+          const prop = m.is_property ? ' {property}' : '';
+          children.push(e('text', { key: 'm'+i, x: BOX_PAD, y: methStart + 2 + (i+0.5)*BOX_ROW, fontSize: 11, fontFamily: 'monospace', fill: '#374151', dominantBaseline: 'middle' },
+            `${vis(m.visibility)} ${m.name}(${(m.params||[]).join(', ')})${m.return_annotation ? ': '+m.return_annotation : ''}${prop}`));
+        });
+      }
+
+      return e('g', {
+        transform: `translate(${x - width/2}, ${y - height/2})`,
+        opacity: dimmed ? 0.15 : 1, style: { cursor: 'pointer' },
+        onMouseDown, onClick
+      }, ...children);
+    }
+
+    function SuggestionPanel({ suggestions, selectedSuggestion, onSelect, selectedClass, onSelectClass }) {
+      const filtered = selectedClass ? suggestions.filter(s => s.class_name === selectedClass) : suggestions;
+      return e('div', { style: { width: 340, borderLeft: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', background: '#fff', fontSize: 13, fontFamily: 'system-ui' } },
+        e('div', { style: { padding: '12px 16px', borderBottom: '1px solid #e5e7eb', fontWeight: 700, fontSize: 15, display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+          e('span', null, `Suggestions (${filtered.length})`),
+          selectedClass && e('button', { onClick: () => onSelectClass(null), style: { fontSize: 11, color: '#6b7280', background: '#f3f4f6', border: '1px solid #d1d5db', borderRadius: 4, padding: '2px 8px', cursor: 'pointer' } }, 'Clear filter')
+        ),
+        e('div', { style: { flex: 1, overflowY: 'auto' } },
+          filtered.length === 0 && e('div', { style: { padding: 24, textAlign: 'center', color: '#9ca3af' } }, 'No suggestions.'),
+          filtered.map((s, i) => {
+            const realIdx = suggestions.indexOf(s);
+            const isSel = selectedSuggestion === realIdx;
+            return e('div', { key: i, onClick: () => onSelect(isSel ? null : realIdx), style: { padding: '10px 16px', borderBottom: '1px solid #f3f4f6', cursor: 'pointer', background: isSel ? SEV_BG[s.severity] : 'transparent', borderLeft: `3px solid ${SEV_COLORS[s.severity] || '#9ca3af'}` } },
+              e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 } },
+                e('span', { style: { fontWeight: 600, fontSize: 12 } }, s.title),
+                e('span', { style: { fontSize: 9, padding: '1px 5px', borderRadius: 3, background: SEV_COLORS[s.severity], color: '#fff', fontWeight: 600 } }, s.severity)
+              ),
+              e('div', { style: { color: '#4b5563', fontSize: 11, lineHeight: '1.4' } }, s.description),
+              isSel && s.evidence && s.evidence.length > 0 && e('div', { style: { marginTop: 6, paddingLeft: 8, borderLeft: '2px solid #d1d5db' } },
+                s.evidence.map((ev, j) => e('div', { key: j, style: { fontSize: 10, color: '#6b7280', marginBottom: 2 } }, ev))
+              )
+            );
+          })
+        )
+      );
+    }
+
+    function UMLVisualizer({ classes, suggestions }) {
+      const svgRef = React.useRef(null);
+      const [positions, setPositions] = React.useState({});
+      const [viewBox, setViewBox] = React.useState({ x: 0, y: 0, w: 900, h: 600 });
+      const [dragging, setDragging] = React.useState(null);
+      const [selectedClass, setSelectedClass] = React.useState(null);
+      const [selectedSuggestion, setSelectedSuggestion] = React.useState(null);
+
+      const boxes = {};
+      classes.forEach(c => { boxes[c.name] = measureBox(c); });
+      const nameSet = new Set(classes.map(c => c.name));
+
+      React.useEffect(() => {
+        if (!classes.length) return;
+        const allEdges = [];
+        classes.forEach(c => {
+          (c.bases||[]).forEach(b => { if (nameSet.has(b)) allEdges.push([c.name, b]); });
+          (c.referenced_types||[]).forEach(r => { if (nameSet.has(r) && r !== c.name) allEdges.push([c.name, r]); });
+        });
+        const pos = initPositions(classes.map(c => c.name), 900, 600);
+        simulate(pos, allEdges, { repulsion: 15000, attraction: 0.003, idealLen: 220, iterations: 300 });
+        setPositions({ ...pos });
+        setViewBox(fitViewBox(pos, 120, 200, 80));
+      }, []);
+
+      const affectedClasses = React.useMemo(() => {
+        if (selectedSuggestion == null) return null;
+        const s = suggestions[selectedSuggestion];
+        if (!s) return null;
+        const names = new Set([s.class_name]);
+        if (s.evidence) s.evidence.forEach(ev => {
+          const m = ev.match(/^(\w+) references (\w+)$/);
+          if (m) { names.add(m[1]); names.add(m[2]); }
+        });
+        return names;
+      }, [selectedSuggestion, suggestions]);
+
+      const onNodeMouseDown = React.useCallback((ev, name) => {
+        ev.stopPropagation();
+        setDragging({ name, startX: ev.clientX, startY: ev.clientY, origX: positions[name].x, origY: positions[name].y });
+      }, [positions]);
+
+      const onMouseMove = React.useCallback((ev) => {
+        if (!dragging) return;
+        const svg = svgRef.current, rect = svg.getBoundingClientRect();
+        const sx = viewBox.w / rect.width, sy = viewBox.h / rect.height;
+        setPositions(prev => ({ ...prev, [dragging.name]: { ...prev[dragging.name], x: dragging.origX + (ev.clientX - dragging.startX) * sx, y: dragging.origY + (ev.clientY - dragging.startY) * sy } }));
+      }, [dragging, viewBox]);
+
+      const onMouseUp = React.useCallback(() => setDragging(null), []);
+
+      // Build edges
+      const inheritEdges = [], assocEdges = [];
+      classes.forEach(c => {
+        (c.bases||[]).forEach(b => { if (nameSet.has(b)) inheritEdges.push([c.name, b]); });
+        (c.referenced_types||[]).forEach(r => { if (nameSet.has(r) && r !== c.name) assocEdges.push([c.name, r]); });
+      });
+
+      function edgePath(from, to) {
+        const a = positions[from], b = positions[to];
+        if (!a || !b) return null;
+        const bxA = boxes[from], bxB = boxes[to];
+        const dx = b.x - a.x, dy = b.y - a.y, dist = Math.max(Math.sqrt(dx*dx+dy*dy), 1);
+        const ux = dx/dist, uy = dy/dist;
+        return { sx: a.x + ux * (bxA.width/2+2), sy: a.y + uy * (bxA.height/2+2), ex: b.x - ux * (bxB.width/2+2), ey: b.y - uy * (bxB.height/2+2), ux, uy };
+      }
+
+      return e('div', { style: { display: 'flex', height: '100%', minHeight: 600 } },
+        e('div', { style: { flex: 1 } },
+          e('svg', { ref: svgRef, viewBox: `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`, style: { width: '100%', height: '100%', background: '#fafafa' }, onMouseMove, onMouseUp, onMouseLeave: onMouseUp },
+            // Association edges (dashed)
+            assocEdges.map(([from, to]) => {
+              const p = edgePath(from, to); if (!p) return null;
+              const dim = affectedClasses && !affectedClasses.has(from) && !affectedClasses.has(to);
+              const a = 6;
+              return e('g', { key: `a-${from}-${to}`, opacity: dim ? 0.1 : 1 },
+                e('line', { x1: p.sx, y1: p.sy, x2: p.ex, y2: p.ey, stroke: '#6b7280', strokeWidth: 1, strokeDasharray: '4 3' }),
+                e('polygon', { points: `${p.ex},${p.ey} ${p.ex+p.ux*a-p.uy*a*0.35},${p.ey+p.uy*a+p.ux*a*0.35} ${p.ex+p.ux*a+p.uy*a*0.35},${p.ey+p.uy*a-p.ux*a*0.35}`, fill: '#6b7280' })
+              );
+            }),
+            // Inheritance edges (hollow triangle)
+            inheritEdges.map(([child, parent]) => {
+              const p = edgePath(child, parent); if (!p) return null;
+              const dim = affectedClasses && !affectedClasses.has(child) && !affectedClasses.has(parent);
+              const a = 8;
+              return e('g', { key: `i-${child}-${parent}`, opacity: dim ? 0.1 : 1 },
+                e('line', { x1: p.sx, y1: p.sy, x2: p.ex, y2: p.ey, stroke: '#374151', strokeWidth: 1.5 }),
+                e('polygon', { points: `${p.ex},${p.ey} ${p.ex+p.ux*a-p.uy*a*0.5},${p.ey+p.uy*a+p.ux*a*0.5} ${p.ex+p.ux*a+p.uy*a*0.5},${p.ey+p.uy*a-p.ux*a*0.5}`, fill: '#fff', stroke: '#374151', strokeWidth: 1.5 })
+              );
+            }),
+            // Class boxes
+            classes.map(cls => {
+              const pos = positions[cls.name]; if (!pos) return null;
+              const isAffected = affectedClasses ? affectedClasses.has(cls.name) : false;
+              const isDimmed = affectedClasses ? !isAffected : false;
+              const isSel = selectedClass === cls.name;
+              return e(UMLBox, { key: cls.name, cls, x: pos.x, y: pos.y, highlighted: isAffected, dimmed: isDimmed, selected: isSel,
+                onMouseDown: ev => onNodeMouseDown(ev, cls.name),
+                onClick: () => { setSelectedClass(prev => prev === cls.name ? null : cls.name); setSelectedSuggestion(null); }
+              });
+            })
+          )
+        ),
+        suggestions.length > 0 && e(SuggestionPanel, { suggestions, selectedSuggestion, onSelect: setSelectedSuggestion, selectedClass, onSelectClass: setSelectedClass })
+      );
+    }
+
+    // =========================================================================
+    // App shell
+    // =========================================================================
+    function App() {
+      const [tab, setTab] = React.useState('dep');
+      return e(React.Fragment, null,
+        e('div', { className: 'tabs' },
+          e('div', { className: 'tab' + (tab === 'dep' ? ' active' : ''), onClick: () => setTab('dep') }, 'Dependency Graph'),
+          e('div', { className: 'tab' + (tab === 'uml' ? ' active' : ''), onClick: () => setTab('uml') }, 'UML Diagram + Suggestions')
+        ),
+        e('div', { className: 'info-bar' },
+          tab === 'dep'
+            ? `${DEP_DATA.modules.length} modules, ${DEP_DATA.edges.length} edges \u2014 hover nodes to highlight dependencies, drag to reposition`
+            : `${UML_CLASSES.length} classes, ${UML_SUGGESTIONS.length} suggestions \u2014 click classes to filter suggestions, click suggestions to highlight affected classes`
+        ),
+        e('div', { className: 'panel' },
+          tab === 'dep'
+            ? e(DepGraphVisualizer, { graphData: DEP_DATA })
+            : e(UMLVisualizer, { classes: UML_CLASSES, suggestions: UML_SUGGESTIONS })
+        )
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(e(App));
+  </script>
+</body>
+</html>
